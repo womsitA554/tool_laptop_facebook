@@ -360,3 +360,52 @@ def test_postgres_sql_translator_and_compat_row():
     assert row[0] == 7
     assert row[1] == "ThinkPad"
 
+
+def test_bootstrap_and_auto_sku_collision_handling(client):
+    tc, _ = client
+
+    # Initial bootstrap returns all top-level collections in one call
+    boot = tc.get("/api/bootstrap")
+    assert boot.status_code == 200
+    payload = boot.json()
+    assert set(payload.keys()) == {
+        "dashboard",
+        "laptops",
+        "groups",
+        "templates",
+        "schedule",
+        "history",
+        "settings",
+    }
+    assert payload["dashboard"]["total_laptops"] == 0
+    assert len(payload["templates"]) == 4
+
+    # First laptop with auto_sku gets LT-001
+    r1 = tc.post(
+        "/api/laptops",
+        json={"sku": "LT-001", "auto_sku": True, "name": "ThinkPad T14", "price_vnd": 11500000},
+    )
+    assert r1.status_code == 201
+    assert r1.json()["sku"] == "LT-001"
+
+    # Submitting stale LT-001 again with auto_sku=True auto-increments instead of 400
+    r2 = tc.post(
+        "/api/laptops",
+        json={"sku": "LT-001", "auto_sku": True, "name": "ThinkPad T14 Gen 2", "price_vnd": 12500000},
+    )
+    assert r2.status_code == 201
+    assert r2.json()["sku"] == "LT-002"
+
+    # Manual duplicate SKU without auto_sku still rejects cleanly with 400
+    r3 = tc.post(
+        "/api/laptops",
+        json={"sku": "LT-001", "auto_sku": False, "name": "Manual Dup", "price_vnd": 9000000},
+    )
+    assert r3.status_code == 400
+
+    # Bootstrap reflects both created laptops
+    boot2 = tc.get("/api/bootstrap").json()
+    assert boot2["dashboard"]["total_laptops"] == 2
+    assert len(boot2["laptops"]) == 2
+
+

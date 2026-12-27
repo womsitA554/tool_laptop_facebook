@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.database import (
+    close_pools,
     generate_next_sku,
     get_db,
     get_db_path,
@@ -48,8 +49,11 @@ from app.services.auth import (
     SESSION_COOKIE_NAME,
     USERNAME_RE,
     create_session_token,
+    get_cached_user,
     get_or_create_secret_key,
     hash_password,
+    invalidate_user_cache,
+    set_cached_user,
     verify_password,
     verify_session_token,
 )
@@ -84,24 +88,38 @@ _SCHEDULE_JOIN_SELECT = """
 """
 
 
+_CLOUD_TELEGRAM_ACTIVE: bool | None = None
+
+
 async def _reminder_loop(stop_event: asyncio.Event) -> None:
-    """Background loop checking every 20s for due scheduled posts."""
+    """Background loop checking for due scheduled posts without keeping Neon awake unnecessarily."""
+    cloud = _is_cloud_runtime()
+    interval = 60.0 if cloud else 20.0
     while not stop_event.is_set():
+        should_run = True
+        if cloud and _CLOUD_TELEGRAM_ACTIVE is False:
+            should_run = False
+        if should_run:
+            try:
+                await asyncio.to_thread(run_due_notifications_once)
+            except Exception:
+                pass
         try:
-            await asyncio.to_thread(run_due_notifications_once)
-        except Exception:
-            # Keep the background loop alive even if an OS toast call errors.
-            pass
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
         except asyncio.TimeoutError:
             continue
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite schema and run background reminder loop."""
+    """Initialize schema, warm secret cache, and run background reminder loop."""
+    global _CLOUD_TELEGRAM_ACTIVE
     init_db()
+    with get_db() as conn:
+        get_or_create_secret_key(conn)
+        settings = load_settings(conn)
+        _CLOUD_TELEGRAM_ACTIVE = settings.get("telegram_enabled", "0") == "1"
+
     stop_event = asyncio.Event()
     task = asyncio.create_task(_reminder_loop(stop_event))
     try:
@@ -111,6 +129,7 @@ async def lifespan(_app: FastAPI):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        close_pools()
 
 
 app = FastAPI(
@@ -153,6 +172,34 @@ def _set_session_cookie(response: Response, token: str, request: Request) -> Non
     )
 
 
+def _authenticate_from_token_sync(token: str | None) -> dict[str, Any] | None:
+    if not token:
+        return None
+    secret = get_or_create_secret_key(None)
+    if not secret:
+        with get_db() as conn:
+            secret = get_or_create_secret_key(conn)
+    payload = verify_session_token(token, secret)
+    if not payload:
+        return None
+
+    uid = int(payload["uid"])
+    cached = get_cached_user(uid)
+    if cached is not None:
+        return cached
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, username, display_name, created_at FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+    if row is None:
+        return None
+    user_dict = dict(row)
+    set_cached_user(user_dict)
+    return user_dict
+
+
 def _get_authenticated_user(conn: Any, request: Request) -> dict[str, Any] | None:
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
@@ -161,19 +208,38 @@ def _get_authenticated_user(conn: Any, request: Request) -> dict[str, Any] | Non
     payload = verify_session_token(token, secret)
     if not payload:
         return None
+    uid = int(payload["uid"])
+    cached = get_cached_user(uid)
+    if cached is not None:
+        return cached
     row = conn.execute(
         "SELECT id, username, display_name, created_at FROM users WHERE id = ?",
-        (payload["uid"],),
+        (uid,),
     ).fetchone()
-    return dict(row) if row is not None else None
+    if row is None:
+        return None
+    user_dict = dict(row)
+    set_cached_user(user_dict)
+    return user_dict
 
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
-        with get_db() as conn:
-            user = _get_authenticated_user(conn, request)
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not token:
+            return JSONResponse(status_code=401, content={"detail": "Chưa đăng nhập."})
+        secret = get_or_create_secret_key(None)
+        if secret:
+            payload = verify_session_token(token, secret)
+            if not payload:
+                return JSONResponse(status_code=401, content={"detail": "Chưa đăng nhập."})
+            cached = get_cached_user(int(payload["uid"]))
+            if cached is not None:
+                request.state.user = cached
+                return await call_next(request)
+        user = await asyncio.to_thread(_authenticate_from_token_sync, token)
         if user is None:
             return JSONResponse(status_code=401, content={"detail": "Chưa đăng nhập."})
         request.state.user = user
@@ -239,15 +305,44 @@ def _get_template_or_default(conn: Any, template_id: int | None) -> dict[str, An
     return dict(row)
 
 
+def _enrich_schedule_rows_batch(conn: Any, rows: list[Any]) -> list[dict[str, Any]]:
+    """Enrich schedule rows with warnings, local filenames, and batch-loaded cloud photos."""
+    items = [dict(r) for r in rows]
+    if not items:
+        return []
+
+    laptop_ids = sorted({int(item["laptop_id"]) for item in items})
+    photos_by_laptop: dict[int, list[dict[str, Any]]] = {lid: [] for lid in laptop_ids}
+    placeholders = ",".join("?" for _ in laptop_ids)
+    photo_rows = conn.execute(
+        f"SELECT id, laptop_id, filename, content_type, size_bytes FROM laptop_photos "
+        f"WHERE laptop_id IN ({placeholders}) ORDER BY id ASC",
+        laptop_ids,
+    ).fetchall()
+    for pr in photo_rows:
+        lid = int(pr["laptop_id"])
+        photos_by_laptop.setdefault(lid, []).append(
+            {
+                "id": pr["id"],
+                "filename": pr["filename"],
+                "content_type": pr["content_type"],
+                "size_bytes": pr["size_bytes"],
+                "url": f"/api/photos/{pr['id']}",
+            }
+        )
+
+    for item in items:
+        try:
+            item["warnings"] = json.loads(item.get("warnings_json") or "[]")
+        except json.JSONDecodeError:
+            item["warnings"] = []
+        item["images"] = list_images_in_dir(item.get("image_dir") or "")
+        item["cloud_photos"] = photos_by_laptop.get(int(item["laptop_id"]), [])
+    return items
+
+
 def _enrich_schedule_row(conn: Any, row: Any) -> dict[str, Any]:
-    item = dict(row)
-    try:
-        item["warnings"] = json.loads(item.get("warnings_json") or "[]")
-    except json.JSONDecodeError:
-        item["warnings"] = []
-    item["images"] = list_images_in_dir(item.get("image_dir") or "")
-    item["cloud_photos"] = _list_cloud_photos(conn, laptop_id=item["laptop_id"])
-    return item
+    return _enrich_schedule_rows_batch(conn, [row])[0]
 
 
 @app.get("/", include_in_schema=False)
@@ -358,6 +453,7 @@ def auth_login(payload: LoginCredentials, request: Request, response: Response):
 @app.post("/api/auth/logout")
 def auth_logout(response: Response):
     """Clear active session cookie."""
+    invalidate_user_cache()
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -376,7 +472,215 @@ def auth_change_password(payload: ChangePasswordRequest, request: Request):
             "UPDATE users SET password_hash = ? WHERE id = ?",
             (hash_password(payload.new_password), user["id"]),
         )
+    invalidate_user_cache(user["id"])
     return {"ok": True, "message": "Đã đổi mật khẩu thành công."}
+
+
+# ---------------------------------------------------------------------------
+# Query Helpers & Bootstrap (Single-Connection Fast Load)
+# ---------------------------------------------------------------------------
+
+def _query_dashboard(conn: Any, settings: dict[str, str] | None = None) -> dict[str, Any]:
+    settings = settings or load_settings(conn)
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    now_str = now.strftime("%Y-%m-%dT%H:%M")
+
+    posted_today = conn.execute(
+        "SELECT COUNT(*) FROM post_logs WHERE substr(logged_at, 1, 10) = ? AND outcome IN ('posted', 'awaiting_approval')",
+        (today_str,),
+    ).fetchone()[0]
+    available_laptops = conn.execute(
+        "SELECT COUNT(*) FROM laptops WHERE status = 'available'"
+    ).fetchone()[0]
+    total_laptops = conn.execute("SELECT COUNT(*) FROM laptops").fetchone()[0]
+    active_groups = conn.execute("SELECT COUNT(*) FROM groups WHERE is_active = 1").fetchone()[0]
+    pending_count = conn.execute(
+        "SELECT COUNT(*) FROM schedule_queue WHERE status IN ('pending', 'prepared')"
+    ).fetchone()[0]
+
+    queue_sql = _SCHEDULE_JOIN_SELECT + """
+        WHERE sq.status IN ('pending', 'prepared')
+        ORDER BY sq.scheduled_at ASC
+    """
+    all_pending = _enrich_schedule_rows_batch(conn, conn.execute(queue_sql).fetchall())
+    due_now = [item for item in all_pending if item["scheduled_at"] <= now_str]
+    upcoming = [item for item in all_pending if item["scheduled_at"] > now_str]
+
+    recent_logs = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT pl.*, l.sku AS laptop_sku, l.name AS laptop_name, g.name AS group_name, g.url AS group_url
+            FROM post_logs pl
+            LEFT JOIN laptops l ON l.id = pl.laptop_id
+            LEFT JOIN groups g ON g.id = pl.group_id
+            ORDER BY pl.logged_at DESC LIMIT 12
+            """
+        ).fetchall()
+    ]
+
+    return {
+        "posted_today": posted_today,
+        "daily_limit": int(settings.get("daily_post_limit") or 8),
+        "min_interval_minutes": int(settings.get("min_interval_minutes") or 12),
+        "available_laptops": available_laptops,
+        "total_laptops": total_laptops,
+        "active_groups": active_groups,
+        "pending_count": pending_count,
+        "due_now": due_now,
+        "upcoming": upcoming,
+        "recent_logs": recent_logs,
+        "sound_alert_enabled": settings.get("sound_alert_enabled", "1") == "1",
+        "cloud_runtime": _is_cloud_runtime(),
+        "is_postgres": is_postgres_mode(),
+        "server_time": now_str,
+    }
+
+
+def _query_laptops(conn: Any, status: str | None = None) -> list[dict[str, Any]]:
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM laptops WHERE status = ? ORDER BY updated_at DESC, id DESC",
+            (status,),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM laptops ORDER BY updated_at DESC, id DESC").fetchall()
+
+    if not rows:
+        return []
+
+    photos_map: dict[int, list[dict[str, Any]]] = {}
+    for pr in conn.execute(
+        "SELECT id, laptop_id, filename, content_type, size_bytes FROM laptop_photos WHERE laptop_id IS NOT NULL ORDER BY id ASC"
+    ).fetchall():
+        lid = int(pr["laptop_id"])
+        photos_map.setdefault(lid, []).append(
+            {
+                "id": pr["id"],
+                "filename": pr["filename"],
+                "content_type": pr["content_type"],
+                "size_bytes": pr["size_bytes"],
+                "url": f"/api/photos/{pr['id']}",
+            }
+        )
+
+    counts_map: dict[int, int] = {}
+    for cr in conn.execute(
+        "SELECT laptop_id, COUNT(*) AS cnt FROM post_logs "
+        "WHERE outcome IN ('posted', 'awaiting_approval') GROUP BY laptop_id"
+    ).fetchall():
+        counts_map[int(cr["laptop_id"])] = int(cr["cnt"])
+
+    items = []
+    for row in rows:
+        item = dict(row)
+        imgs = list_images_in_dir(item.get("image_dir") or "")
+        cloud_photos = photos_map.get(int(item["id"]), [])
+        item["images"] = imgs
+        item["cloud_photos"] = cloud_photos
+        item["image_count"] = len({p["filename"] for p in cloud_photos} | set(imgs))
+        item["posted_count"] = counts_map.get(int(item["id"]), 0)
+        items.append(item)
+    return items
+
+
+def _query_groups(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM groups ORDER BY is_active DESC, name ASC").fetchall()
+    if not rows:
+        return []
+
+    last_map: dict[int, str] = {}
+    for lr in conn.execute(
+        "SELECT group_id, MAX(logged_at) AS last_logged_at FROM post_logs "
+        "WHERE outcome IN ('posted', 'awaiting_approval') GROUP BY group_id"
+    ).fetchall():
+        if lr["last_logged_at"]:
+            last_map[int(lr["group_id"])] = str(lr["last_logged_at"])
+
+    now = datetime.now()
+    items = []
+    for row in rows:
+        item = dict(row)
+        last_ts = last_map.get(int(item["id"]))
+        item["last_posted_at"] = last_ts
+        item["cooldown_remaining_hours"] = 0.0
+        if last_ts:
+            try:
+                last_dt = datetime.strptime(last_ts[:19], "%Y-%m-%dT%H:%M:%S")
+                elapsed_h = (now - last_dt).total_seconds() / 3600.0
+                remain = max(0.0, float(item["cooldown_hours"]) - elapsed_h)
+                item["cooldown_remaining_hours"] = round(remain, 1)
+            except ValueError:
+                pass
+        item["requires_approval"] = bool(item["requires_approval"])
+        item["allow_price"] = bool(item["allow_price"])
+        item["allow_phone_link"] = bool(item["allow_phone_link"])
+        item["is_active"] = bool(item["is_active"])
+        items.append(item)
+    return items
+
+
+def _query_templates(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM templates ORDER BY is_active DESC, id ASC").fetchall()
+    result = []
+    for row in rows:
+        d = dict(row)
+        d["is_active"] = bool(d["is_active"])
+        result.append(d)
+    return result
+
+
+def _query_schedule(conn: Any, status: str | None = None) -> list[dict[str, Any]]:
+    sql = _SCHEDULE_JOIN_SELECT
+    params: list[Any] = []
+    if status and status != "all":
+        sql += " WHERE sq.status = ?"
+        params.append(status)
+    sql += " ORDER BY sq.scheduled_at ASC, sq.id ASC"
+    rows = conn.execute(sql, params).fetchall()
+    return _enrich_schedule_rows_batch(conn, rows)
+
+
+def _query_history(conn: Any, limit: int = 100) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT pl.*,
+               l.sku AS laptop_sku, l.name AS laptop_name, l.price_vnd AS laptop_price,
+               g.name AS group_name, g.url AS group_url,
+               t.name AS template_name
+        FROM post_logs pl
+        LEFT JOIN laptops l ON l.id = pl.laptop_id
+        LEFT JOIN groups g ON g.id = pl.group_id
+        LEFT JOIN templates t ON t.id = pl.template_id
+        ORDER BY pl.logged_at DESC, pl.id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _query_settings(conn: Any) -> dict[str, str]:
+    data = load_settings(conn)
+    data.pop("auth_secret_key", None)
+    return data
+
+
+@app.get("/api/bootstrap")
+def get_bootstrap():
+    """Fetch all workspace data in one HTTP call over a single pooled DB connection."""
+    with get_db() as conn:
+        settings = _query_settings(conn)
+        return {
+            "dashboard": _query_dashboard(conn, settings=settings),
+            "laptops": _query_laptops(conn),
+            "groups": _query_groups(conn),
+            "templates": _query_templates(conn),
+            "schedule": _query_schedule(conn, status="all"),
+            "history": _query_history(conn, limit=80),
+            "settings": settings,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -387,61 +691,7 @@ def auth_change_password(payload: ChangePasswordRequest, request: Request):
 def get_dashboard():
     """Return summary metrics, due reminders, upcoming queue, and recent history."""
     with get_db() as conn:
-        settings = load_settings(conn)
-        now = datetime.now()
-        today_str = now.strftime("%Y-%m-%d")
-        now_str = now.strftime("%Y-%m-%dT%H:%M")
-
-        posted_today = conn.execute(
-            "SELECT COUNT(*) FROM post_logs WHERE substr(logged_at, 1, 10) = ? AND outcome IN ('posted', 'awaiting_approval')",
-            (today_str,),
-        ).fetchone()[0]
-        available_laptops = conn.execute(
-            "SELECT COUNT(*) FROM laptops WHERE status = 'available'"
-        ).fetchone()[0]
-        total_laptops = conn.execute("SELECT COUNT(*) FROM laptops").fetchone()[0]
-        active_groups = conn.execute("SELECT COUNT(*) FROM groups WHERE is_active = 1").fetchone()[0]
-        pending_count = conn.execute(
-            "SELECT COUNT(*) FROM schedule_queue WHERE status IN ('pending', 'prepared')"
-        ).fetchone()[0]
-
-        queue_sql = _SCHEDULE_JOIN_SELECT + """
-            WHERE sq.status IN ('pending', 'prepared')
-            ORDER BY sq.scheduled_at ASC
-        """
-        all_pending = [_enrich_schedule_row(conn, r) for r in conn.execute(queue_sql).fetchall()]
-        due_now = [item for item in all_pending if item["scheduled_at"] <= now_str]
-        upcoming = [item for item in all_pending if item["scheduled_at"] > now_str]
-
-        recent_logs = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT pl.*, l.sku AS laptop_sku, l.name AS laptop_name, g.name AS group_name, g.url AS group_url
-                FROM post_logs pl
-                LEFT JOIN laptops l ON l.id = pl.laptop_id
-                LEFT JOIN groups g ON g.id = pl.group_id
-                ORDER BY pl.logged_at DESC LIMIT 12
-                """
-            ).fetchall()
-        ]
-
-        return {
-            "posted_today": posted_today,
-            "daily_limit": int(settings.get("daily_post_limit") or 8),
-            "min_interval_minutes": int(settings.get("min_interval_minutes") or 12),
-            "available_laptops": available_laptops,
-            "total_laptops": total_laptops,
-            "active_groups": active_groups,
-            "pending_count": pending_count,
-            "due_now": due_now,
-            "upcoming": upcoming,
-            "recent_logs": recent_logs,
-            "sound_alert_enabled": settings.get("sound_alert_enabled", "1") == "1",
-            "cloud_runtime": _is_cloud_runtime(),
-            "is_postgres": is_postgres_mode(),
-            "server_time": now_str,
-        }
+        return _query_dashboard(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -452,28 +702,7 @@ def get_dashboard():
 def list_laptops(status: Optional[str] = Query(default=None)):
     """List all laptops with image count and post count."""
     with get_db() as conn:
-        if status:
-            rows = conn.execute(
-                "SELECT * FROM laptops WHERE status = ? ORDER BY updated_at DESC, id DESC",
-                (status,),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM laptops ORDER BY updated_at DESC, id DESC").fetchall()
-
-        items = []
-        for row in rows:
-            item = dict(row)
-            imgs = list_images_in_dir(item.get("image_dir") or "")
-            cloud_photos = _list_cloud_photos(conn, laptop_id=item["id"])
-            item["images"] = imgs
-            item["cloud_photos"] = cloud_photos
-            item["image_count"] = len({p["filename"] for p in cloud_photos} | set(imgs))
-            item["posted_count"] = conn.execute(
-                "SELECT COUNT(*) FROM post_logs WHERE laptop_id = ? AND outcome IN ('posted', 'awaiting_approval')",
-                (item["id"],),
-            ).fetchone()[0]
-            items.append(item)
-        return items
+        return _query_laptops(conn, status=status)
 
 
 @app.get("/api/laptops/next-sku")
@@ -496,10 +725,13 @@ def create_laptop(payload: LaptopCreate):
                 "SELECT id FROM laptops WHERE LOWER(sku) = LOWER(?)", (sku,)
             ).fetchone()
             if clash is not None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Mã máy '{sku}' đã tồn tại. Vui lòng chọn mã khác hoặc để trống để tự sinh.",
-                )
+                if payload.auto_sku:
+                    sku = generate_next_sku(conn)
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Mã máy '{sku}' đã tồn tại. Vui lòng chọn mã khác hoặc để trống để tự sinh.",
+                    )
 
         cur = conn.execute(
             """
@@ -634,35 +866,7 @@ def open_laptop_folder(laptop_id: int):
 def list_groups():
     """List Facebook groups enriched with cooldown status."""
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM groups ORDER BY is_active DESC, name ASC").fetchall()
-        now = datetime.now()
-        items = []
-        for row in rows:
-            item = dict(row)
-            last_post = conn.execute(
-                """
-                SELECT logged_at FROM post_logs
-                WHERE group_id = ? AND outcome IN ('posted', 'awaiting_approval')
-                ORDER BY logged_at DESC LIMIT 1
-                """,
-                (item["id"],),
-            ).fetchone()
-            item["last_posted_at"] = last_post["logged_at"] if last_post else None
-            item["cooldown_remaining_hours"] = 0.0
-            if last_post:
-                try:
-                    last_dt = datetime.strptime(last_post["logged_at"][:19], "%Y-%m-%dT%H:%M:%S")
-                    elapsed_h = (now - last_dt).total_seconds() / 3600.0
-                    remain = max(0.0, float(item["cooldown_hours"]) - elapsed_h)
-                    item["cooldown_remaining_hours"] = round(remain, 1)
-                except ValueError:
-                    pass
-            item["requires_approval"] = bool(item["requires_approval"])
-            item["allow_price"] = bool(item["allow_price"])
-            item["allow_phone_link"] = bool(item["allow_phone_link"])
-            item["is_active"] = bool(item["is_active"])
-            items.append(item)
-        return items
+        return _query_groups(conn)
 
 
 @app.post("/api/groups", status_code=201)
@@ -730,13 +934,7 @@ def delete_group(group_id: int):
 def list_templates():
     """List post caption templates."""
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM templates ORDER BY is_active DESC, id ASC").fetchall()
-        result = []
-        for row in rows:
-            d = dict(row)
-            d["is_active"] = bool(d["is_active"])
-            result.append(d)
-        return result
+        return _query_templates(conn)
 
 
 @app.post("/api/templates", status_code=201)
@@ -825,14 +1023,7 @@ def render_preview(payload: RenderPreviewRequest):
 def list_schedule(status: Optional[str] = Query(default=None)):
     """List scheduled items sorted by scheduled_at."""
     with get_db() as conn:
-        sql = _SCHEDULE_JOIN_SELECT
-        params: list[Any] = []
-        if status and status != "all":
-            sql += " WHERE sq.status = ?"
-            params.append(status)
-        sql += " ORDER BY sq.scheduled_at ASC, sq.id ASC"
-        rows = conn.execute(sql, params).fetchall()
-        return [_enrich_schedule_row(conn, r) for r in rows]
+        return _query_schedule(conn, status=status)
 
 
 @app.post("/api/schedule", status_code=201)
@@ -1097,22 +1288,7 @@ def complete_schedule_post(schedule_id: int, payload: CompletePostRequest):
 def list_history(limit: int = Query(default=100, ge=1, le=500)):
     """List posting history with laptop and group names."""
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT pl.*,
-                   l.sku AS laptop_sku, l.name AS laptop_name, l.price_vnd AS laptop_price,
-                   g.name AS group_name, g.url AS group_url,
-                   t.name AS template_name
-            FROM post_logs pl
-            LEFT JOIN laptops l ON l.id = pl.laptop_id
-            LEFT JOIN groups g ON g.id = pl.group_id
-            LEFT JOIN templates t ON t.id = pl.template_id
-            ORDER BY pl.logged_at DESC, pl.id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _query_history(conn, limit=limit)
 
 
 @app.delete("/api/history/{log_id}")
@@ -1134,14 +1310,13 @@ def delete_history_entry(log_id: int):
 def get_settings():
     """Fetch safety and notification settings without exposing internal signing secrets."""
     with get_db() as conn:
-        data = load_settings(conn)
-        data.pop("auth_secret_key", None)
-        return data
+        return _query_settings(conn)
 
 
 @app.put("/api/settings")
 def update_settings(payload: SettingsUpdate):
     """Save safety and notification settings."""
+    global _CLOUD_TELEGRAM_ACTIVE
     with get_db() as conn:
         for key, value in payload.values.items():
             if key == "auth_secret_key":
@@ -1151,8 +1326,8 @@ def update_settings(payload: SettingsUpdate):
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, str(value)),
             )
-        data = load_settings(conn)
-        data.pop("auth_secret_key", None)
+        data = _query_settings(conn)
+        _CLOUD_TELEGRAM_ACTIVE = data.get("telegram_enabled", "0") == "1"
         return data
 
 

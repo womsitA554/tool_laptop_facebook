@@ -964,18 +964,38 @@ function localInputNow(offsetMinutes = 2) {
 }
 
 async function api(url, options = {}) {
+  const { timeoutMs: rawTimeout, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timeoutMs = Number(rawTimeout || 25000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const opts = {
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
+    ...fetchOptions,
+    signal: fetchOptions.signal || controller.signal,
+    headers: { "Content-Type": "application/json", ...(fetchOptions.headers || {}) },
   };
-  const res = await fetch(url, opts);
+  let res;
+  try {
+    res = await fetch(url, opts);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Kết nối máy chủ quá lâu (timeout). Vui lòng thử lại sau vài giây.");
+    }
+    throw new Error("Không thể kết nối máy chủ. Kiểm tra mạng hoặc đợi Render khởi động xong.");
+  } finally {
+    clearTimeout(timer);
+  }
   let data = null;
   const text = await res.text();
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    data = { detail: text };
+    const isHtml = /^\s*</.test(text || "");
+    data = {
+      detail: isHtml
+        ? `Máy chủ tạm thời chưa phản hồi (HTTP ${res.status}). Nếu đang dùng gói Free, vui lòng đợi 5-10 giây rồi thử lại.`
+        : text,
+    };
   }
   if (res.status === 401 && !url.startsWith("/api/auth/")) {
     await checkAuthAndBoot(true);
@@ -1035,23 +1055,15 @@ async function copyTextBrowser(text) {
 // ---------------------------------------------------------------------------
 
 async function refreshAll(silentDueCheck = false) {
-  const [dashboard, laptops, groups, templates, schedule, history, settings] = await Promise.all([
-    api("/api/dashboard"),
-    api("/api/laptops"),
-    api("/api/groups"),
-    api("/api/templates"),
-    api("/api/schedule?status=all"),
-    api("/api/history?limit=80"),
-    api("/api/settings"),
-  ]);
+  const data = await api("/api/bootstrap");
 
-  state.dashboard = dashboard;
-  state.laptops = laptops;
-  state.groups = groups;
-  state.templates = templates;
-  state.schedule = schedule;
-  state.history = history;
-  state.settings = settings;
+  state.dashboard = data.dashboard;
+  state.laptops = data.laptops || [];
+  state.groups = data.groups || [];
+  state.templates = data.templates || [];
+  state.schedule = data.schedule || [];
+  state.history = data.history || [];
+  state.settings = data.settings || {};
 
   // Detect newly due items
   const currentDueIds = new Set((dashboard.due_now || []).map((i) => i.id));
@@ -2011,9 +2023,9 @@ function openLaptopModal(id = null, cloneFromId = null) {
     `
       <form id="form-laptop" class="form-grid">
         <div>
-          <label class="field-label">Mã máy / ID phân biệt *</label>
-          <input required class="input" id="laptop-sku-input" name="sku" value="${esc(initialSku)}" placeholder="VD: LT-001 hoặc 4 số cuối Serial" style="font-family: Consolas, monospace; font-weight: 600;" />
-          <div class="field-hint">Tự sinh theo thứ tự hoặc nhập mã riêng/Serial để phân biệt các máy giống cấu hình.</div>
+          <label class="field-label">Mã máy / ID phân biệt (để trống sẽ tự cấp)</label>
+          <input class="input" id="laptop-sku-input" name="sku" value="${esc(initialSku)}" data-auto-sku="${id ? "" : esc(initialSku)}" placeholder="VD: LT-001 hoặc 4 số cuối Serial" style="font-family: Consolas, monospace; font-weight: 600;" />
+          <div class="field-hint">Tự sinh theo thứ tự (tự tránh trùng nếu giữ nguyên/để trống) hoặc nhập Serial riêng.</div>
         </div>
         <div>
           <label class="field-label">Trạng thái</label>
@@ -2075,11 +2087,12 @@ function openLaptopModal(id = null, cloneFromId = null) {
           </div>
           <div id="modal-image-preview"></div>
         </div>
+        <div id="laptop-form-error" class="field-hint" style="display: none; grid-column: 1 / -1; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 8px 10px; font-weight: 500;"></div>
       </form>
     `,
     `
-      <button class="btn btn-ghost" onclick="closeModal()">Hủy</button>
-      <button class="btn btn-primary" onclick="saveLaptopModal(${id || "null"})">${id ? "Lưu thay đổi" : "Thêm Laptop"}</button>
+      <button type="button" class="btn btn-ghost" onclick="closeModal()">Hủy</button>
+      <button type="button" id="btn-save-laptop" class="btn btn-primary" onclick="saveLaptopModal(${id || "null"})">${id ? "Lưu thay đổi" : "Thêm Laptop"}</button>
     `
   );
 
@@ -2331,9 +2344,24 @@ async function browseFolderInto(inputId) {
 
 async function saveLaptopModal(id) {
   const form = document.getElementById("form-laptop");
+  const errBox = document.getElementById("laptop-form-error");
+  const saveBtn = document.getElementById("btn-save-laptop");
+  if (saveBtn && saveBtn.disabled) return;
+  if (errBox) {
+    errBox.style.display = "none";
+    errBox.textContent = "";
+  }
+  const showFormError = (msg) => {
+    if (errBox) {
+      errBox.textContent = msg;
+      errBox.style.display = "block";
+    }
+    showToast(msg, "warn");
+  };
+
   const nameVal = readComboValue("name");
   if (!nameVal) {
-    showToast("Vui lòng chọn hoặc nhập Tên máy.", "warn");
+    showFormError("Vui lòng chọn hoặc nhập Tên máy.");
     const customName = document.getElementById("custom-name");
     const selName = document.getElementById("sel-name");
     if (selName && selName.value === CUSTOM_OPT && customName) customName.focus();
@@ -2342,7 +2370,24 @@ async function saveLaptopModal(id) {
   }
   const fd = new FormData(form);
   const payload = Object.fromEntries(fd.entries());
+  const skuInput = document.getElementById("laptop-sku-input");
+  const autoSuggestedSku = (skuInput?.dataset?.autoSku || "").trim().toUpperCase();
   payload.sku = (payload.sku || "").trim().toUpperCase();
+  if (id && !payload.sku) {
+    showFormError("Vui lòng nhập Mã máy / SKU khi chỉnh sửa.");
+    if (skuInput) skuInput.focus();
+    return;
+  }
+  payload.auto_sku = !id && (!payload.sku || (autoSuggestedSku !== "" && payload.sku === autoSuggestedSku));
+
+  const rawPrice = String(payload.price_vnd ?? "").trim();
+  const parsedPrice = rawPrice === "" ? 0 : Number(rawPrice.replace(/[.,\s]/g, ""));
+  if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+    showFormError("Giá bán không hợp lệ (chỉ nhập số >= 0).");
+    return;
+  }
+  payload.price_vnd = Math.round(parsedPrice);
+
   payload.brand = readComboValue("brand");
   payload.name = nameVal;
   payload.cpu = readComboValue("cpu");
@@ -2356,19 +2401,29 @@ async function saveLaptopModal(id) {
   payload.condition_text = readComboValue("condition_text");
   const batchInput = document.getElementById("laptop-photo-batch-key");
   payload.photo_batch_key = batchInput ? batchInput.value.trim() : "";
-  payload.price_vnd = Number(payload.price_vnd || 0);
+
+  const originalBtnText = saveBtn ? saveBtn.textContent : "";
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Đang lưu...";
+  }
   try {
     if (id) {
-      await api(`/api/laptops/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+      await api(`/api/laptops/${id}`, { method: "PUT", body: JSON.stringify(payload), timeoutMs: 30000 });
       showToast("Đã cập nhật thông tin laptop.", "ok");
     } else {
-      await api("/api/laptops", { method: "POST", body: JSON.stringify(payload) });
-      showToast("Đã thêm laptop mới vào kho.", "ok");
+      const created = await api("/api/laptops", { method: "POST", body: JSON.stringify(payload), timeoutMs: 30000 });
+      showToast(`Đã thêm laptop ${created?.sku || ""} vào kho.`.trim(), "ok");
     }
     closeModal();
     await refreshAll();
   } catch (err) {
-    showToast(err.message, "warn");
+    showFormError(`Lỗi lưu máy: ${(err && err.message) || "Không thể lưu thông tin laptop."}`);
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = originalBtnText;
+    }
   }
 }
 
@@ -2773,10 +2828,10 @@ async function checkAuthAndBoot(fromExpired = false) {
   await refreshAll(false);
   if (!state.pollTimer) {
     state.pollTimer = setInterval(() => {
-      if (state.auth && state.auth.authenticated) {
+      if (state.auth && state.auth.authenticated && !document.hidden) {
         refreshAll(true).catch(() => {});
       }
-    }, 15000);
+    }, 45000);
   }
   return true;
 }

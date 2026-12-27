@@ -12,11 +12,43 @@ import secrets
 import time
 from typing import Any
 
-from app.database import CompatConnection
+from app.database import CompatConnection, get_database_url, get_db_path
 
 SESSION_COOKIE_NAME = "lt_session"
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,40}$")
 PBKDF2_ITERATIONS = 200_000
+_SECRET_CACHE: dict[str, str] = {}
+_USER_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_USER_CACHE_TTL = 60.0
+
+
+def _active_db_key() -> str:
+    return get_database_url() or str(get_db_path())
+
+
+def get_cached_user(user_id: int) -> dict[str, Any] | None:
+    """Return cached user record if still within TTL."""
+    key = (_active_db_key(), int(user_id))
+    entry = _USER_CACHE.get(key)
+    if entry and entry[0] > time.time():
+        return entry[1]
+    return None
+
+
+def set_cached_user(user: dict[str, Any]) -> None:
+    """Cache authenticated user record briefly to avoid redundant DB lookups per API call."""
+    key = (_active_db_key(), int(user["id"]))
+    _USER_CACHE[key] = (time.time() + _USER_CACHE_TTL, user)
+
+
+def invalidate_user_cache(user_id: int | None = None) -> None:
+    """Clear user cache on logout or password change."""
+    db_key = _active_db_key()
+    if user_id is None:
+        for k in [k for k in _USER_CACHE if k[0] == db_key]:
+            _USER_CACHE.pop(k, None)
+    else:
+        _USER_CACHE.pop((db_key, int(user_id)), None)
 
 
 def hash_password(password: str) -> str:
@@ -42,21 +74,35 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(dk, expected)
 
 
-def get_or_create_secret_key(conn: CompatConnection) -> str:
-    """Return APP_SECRET_KEY env var or persist a durable random secret inside DB settings."""
+def get_or_create_secret_key(conn: CompatConnection | None = None) -> str:
+    """Return APP_SECRET_KEY env var or persist/cache a durable random secret inside DB settings."""
     env_secret = (os.environ.get("APP_SECRET_KEY") or "").strip()
     if env_secret:
         return env_secret
+
+    db_key = _active_db_key()
+    cached = _SECRET_CACHE.get(db_key)
+    if cached:
+        return cached
+
+    if conn is None:
+        return ""
+
     row = conn.execute("SELECT value FROM settings WHERE key = 'auth_secret_key'").fetchone()
     if row and row["value"]:
-        return str(row["value"])
+        secret = str(row["value"])
+        _SECRET_CACHE[db_key] = secret
+        return secret
+
     generated = secrets.token_hex(32)
     conn.execute(
         "INSERT INTO settings (key, value) VALUES ('auth_secret_key', ?) ON CONFLICT (key) DO NOTHING",
         (generated,),
     )
     row_after = conn.execute("SELECT value FROM settings WHERE key = 'auth_secret_key'").fetchone()
-    return str(row_after["value"]) if row_after else generated
+    secret = str(row_after["value"]) if row_after else generated
+    _SECRET_CACHE[db_key] = secret
+    return secret
 
 
 def _b64url_encode(data: bytes) -> str:

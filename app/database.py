@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "app.db"
+_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, Any] = {}
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "daily_post_limit": "8",
@@ -224,6 +227,46 @@ def get_db_path(db_path: Path | str | None = None) -> Path:
     return DEFAULT_DB_PATH
 
 
+def _normalize_pg_url(pg_url: str) -> str:
+    if pg_url.startswith("postgres://"):
+        return pg_url.replace("postgres://", "postgresql://", 1)
+    return pg_url
+
+
+def _get_pg_pool(pg_url: str) -> Any:
+    """Return or lazily initialize a resilient psycopg_pool ConnectionPool."""
+    normalized = _normalize_pg_url(pg_url)
+    with _POOL_LOCK:
+        pool = _PG_POOLS.get(normalized)
+        if pool is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            pool = ConnectionPool(
+                conninfo=normalized,
+                min_size=1,
+                max_size=5,
+                open=True,
+                timeout=15.0,
+                max_idle=240.0,
+                check=ConnectionPool.check_connection,
+                kwargs={"row_factory": dict_row, "connect_timeout": 10},
+            )
+            _PG_POOLS[normalized] = pool
+        return pool
+
+
+def close_pools() -> None:
+    """Close any open PostgreSQL connection pools cleanly on app shutdown."""
+    with _POOL_LOCK:
+        for pool in _PG_POOLS.values():
+            try:
+                pool.close()
+            except Exception:
+                pass
+        _PG_POOLS.clear()
+
+
 def connect_db(db_path: Path | str | None = None) -> CompatConnection:
     """Open a configured SQLite or PostgreSQL connection."""
     pg_url = get_database_url(db_path)
@@ -231,9 +274,7 @@ def connect_db(db_path: Path | str | None = None) -> CompatConnection:
         import psycopg
         from psycopg.rows import dict_row
 
-        if pg_url.startswith("postgres://"):
-            pg_url = pg_url.replace("postgres://", "postgresql://", 1)
-        conn = psycopg.connect(pg_url, row_factory=dict_row)
+        conn = psycopg.connect(_normalize_pg_url(pg_url), row_factory=dict_row, connect_timeout=10)
         return CompatConnection(conn, is_postgres=True)
 
     resolved = get_db_path(db_path)
@@ -246,7 +287,14 @@ def connect_db(db_path: Path | str | None = None) -> CompatConnection:
 
 @contextmanager
 def get_db(db_path: Path | str | None = None) -> Iterator[CompatConnection]:
-    """Yield an auto-committing/closing database connection."""
+    """Yield a pooled PostgreSQL connection or local SQLite connection."""
+    pg_url = get_database_url(db_path)
+    if pg_url:
+        pool = _get_pg_pool(pg_url)
+        with pool.connection() as raw_conn:
+            yield CompatConnection(raw_conn, is_postgres=True)
+        return
+
     conn = connect_db(db_path)
     try:
         yield conn
@@ -282,6 +330,7 @@ def init_db(db_path: Path | str | None = None) -> None:
     with get_db(db_path) as conn:
         pk_type = "SERIAL PRIMARY KEY" if conn.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
         blob_type = "BYTEA" if conn.is_postgres else "BLOB"
+        price_type = "BIGINT" if conn.is_postgres else "INTEGER"
 
         conn.executescript(
             f"""
@@ -304,7 +353,7 @@ def init_db(db_path: Path | str | None = None) -> None:
                 gpu TEXT DEFAULT '',
                 screen TEXT DEFAULT '',
                 condition_text TEXT DEFAULT '',
-                price_vnd INTEGER NOT NULL DEFAULT 0,
+                price_vnd {price_type} NOT NULL DEFAULT 0,
                 warranty TEXT DEFAULT '',
                 location TEXT DEFAULT '',
                 contact_note TEXT DEFAULT '',
@@ -386,8 +435,15 @@ def init_db(db_path: Path | str | None = None) -> None:
             """
         )
 
-        # Safe migration for existing SQLite databases created before `sku` column existed
-        if not conn.is_postgres:
+        # Safe migration for existing databases
+        if conn.is_postgres:
+            col_info = conn.execute(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_name = 'laptops' AND column_name = 'price_vnd'"
+            ).fetchone()
+            if col_info and str(col_info["data_type"]).lower() == "integer":
+                conn.execute("ALTER TABLE laptops ALTER COLUMN price_vnd TYPE BIGINT")
+        else:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(laptops)").fetchall()}
             if "sku" not in cols:
                 conn.execute("ALTER TABLE laptops ADD COLUMN sku TEXT NOT NULL DEFAULT ''")

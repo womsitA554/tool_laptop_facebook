@@ -13,6 +13,7 @@ PostOutcome = Literal["posted", "awaiting_approval", "skipped"]
 
 class LaptopBase(BaseModel):
     sku: str = Field(default="", max_length=50)
+    auto_sku: bool = False
     name: str = Field(..., min_length=1, max_length=200)
     brand: str = ""
     cpu: str = ""
