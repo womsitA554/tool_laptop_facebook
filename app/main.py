@@ -19,12 +19,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.database import (
+    DEFAULT_SETTINGS,
     close_pools,
+    execute_batch_selects,
     generate_next_sku,
     get_db,
     get_db_path,
     init_db,
     is_postgres_mode,
+    is_transient_pg_error,
     load_settings,
     now_iso,
 )
@@ -358,11 +361,35 @@ def serve_index():
 # Health & Authentication
 # ---------------------------------------------------------------------------
 
+def _run_readonly(fn):
+    """Run a read-only DB callback in autocommit mode, retrying once if a pooled PG socket dropped."""
+    for attempt in range(2):
+        try:
+            with get_db(readonly=True) as conn:
+                return fn(conn)
+        except Exception as exc:
+            if attempt == 0 and is_transient_pg_error(exc):
+                continue
+            raise
+
+
+def _get_cached_user_from_request(request: Request) -> dict[str, Any] | None:
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        return None
+    secret = get_or_create_secret_key(None)
+    if not secret:
+        return None
+    payload = verify_session_token(token, secret)
+    if not payload:
+        return None
+    return get_cached_user(int(payload["uid"]))
+
+
 @app.get("/api/health")
 def healthcheck():
     """Lightweight health endpoint for Render."""
-    with get_db() as conn:
-        conn.execute("SELECT 1").fetchone()
+    _run_readonly(lambda conn: conn.execute("SELECT 1").fetchone())
     return {
         "status": "ok",
         "db": "postgres" if is_postgres_mode() else "sqlite",
@@ -371,15 +398,32 @@ def healthcheck():
 
 
 @app.get("/api/auth/status")
-def auth_status(request: Request):
-    """Return current authentication state and whether first-time registration is open."""
-    with get_db() as conn:
-        user = _get_authenticated_user(conn, request)
-        total_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
-        settings = load_settings(conn)
+def auth_status(request: Request, bootstrap: int = Query(default=0)):
+    """Return authentication state and optionally full bootstrap payload in 1 DB round-trip."""
+    cached_user = _get_cached_user_from_request(request)
+
+    def _work(conn: Any) -> dict[str, Any]:
+        user = cached_user if cached_user is not None else _get_authenticated_user(conn, request)
+        if bootstrap and user is not None:
+            boot_data, total_users = _build_bootstrap_payload(conn, include_user_count=True)
+            settings = boot_data["settings"]
+        else:
+            batches = execute_batch_selects(
+                conn,
+                [
+                    "SELECT COUNT(*) AS cnt FROM users",
+                    "SELECT key, value FROM settings",
+                ],
+            )
+            total_users = int(batches[0][0]["cnt"]) if batches[0] else 0
+            settings = dict(DEFAULT_SETTINGS)
+            for row in batches[1]:
+                settings[row["key"]] = row["value"]
+            boot_data = None
+
         has_users = total_users > 0
         registration_open = (not has_users) or (settings.get("allow_registration", "0") == "1")
-        return {
+        result = {
             "authenticated": user is not None,
             "user": user,
             "has_users": has_users,
@@ -387,6 +431,11 @@ def auth_status(request: Request):
             "is_cloud": _is_cloud_runtime() or is_postgres_mode(),
             "cloud_runtime": _is_cloud_runtime(),
         }
+        if boot_data is not None:
+            result["bootstrap"] = boot_data
+        return result
+
+    return _run_readonly(_work)
 
 
 @app.post("/api/auth/register", status_code=201)
@@ -417,18 +466,21 @@ def auth_register(payload: AuthCredentials, request: Request, response: Response
 
         display = payload.display_name.strip() or payload.username.strip()
         pw_hash = hash_password(payload.password)
+        ts = now_iso()
         cur = conn.execute(
             "INSERT INTO users (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
-            (username, display, pw_hash, now_iso()),
+            (username, display, pw_hash, ts),
         )
         user_id = cur.lastrowid
         secret = get_or_create_secret_key(conn)
         token = create_session_token(user_id, username, secret)
+        user_info = {"id": user_id, "username": username, "display_name": display, "created_at": ts}
 
+    set_cached_user(user_info)
     _set_session_cookie(response, token, request)
     return {
         "authenticated": True,
-        "user": {"id": user_id, "username": username, "display_name": display},
+        "user": user_info,
     }
 
 
@@ -444,8 +496,14 @@ def auth_login(payload: LoginCredentials, request: Request, response: Response):
             raise HTTPException(status_code=401, detail="Sai tên đăng nhập hoặc mật khẩu.")
         secret = get_or_create_secret_key(conn)
         token = create_session_token(row["id"], row["username"], secret)
-        user_info = {"id": row["id"], "username": row["username"], "display_name": row["display_name"]}
+        user_info = {
+            "id": row["id"],
+            "username": row["username"],
+            "display_name": row["display_name"],
+            "created_at": row["created_at"],
+        }
 
+    set_cached_user(user_info)
     _set_session_cookie(response, token, request)
     return {"authenticated": True, "user": user_info}
 
@@ -667,20 +725,198 @@ def _query_settings(conn: Any) -> dict[str, str]:
     return data
 
 
+def _build_bootstrap_payload(
+    conn: Any,
+    include_user_count: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Load all workspace data in 1 batch round-trip on PostgreSQL (or 10 small reads on SQLite)."""
+    queries = [
+        "SELECT key, value FROM settings",
+        "SELECT * FROM laptops ORDER BY updated_at DESC, id DESC",
+        "SELECT id, laptop_id, filename, content_type, size_bytes FROM laptop_photos WHERE laptop_id IS NOT NULL ORDER BY id ASC",
+        "SELECT * FROM groups ORDER BY is_active DESC, name ASC",
+        "SELECT * FROM templates ORDER BY is_active DESC, id ASC",
+        "SELECT * FROM schedule_queue ORDER BY scheduled_at ASC, id ASC",
+        "SELECT laptop_id, COUNT(*) AS cnt FROM post_logs WHERE outcome IN ('posted', 'awaiting_approval') GROUP BY laptop_id",
+        "SELECT group_id, MAX(logged_at) AS last_logged_at FROM post_logs WHERE outcome IN ('posted', 'awaiting_approval') GROUP BY group_id",
+        "SELECT substr(logged_at, 1, 10) AS day, COUNT(*) AS cnt FROM post_logs WHERE outcome IN ('posted', 'awaiting_approval') GROUP BY substr(logged_at, 1, 10) ORDER BY day DESC LIMIT 14",
+        "SELECT * FROM post_logs ORDER BY logged_at DESC, id DESC LIMIT 80",
+    ]
+    if include_user_count:
+        queries.append("SELECT COUNT(*) AS cnt FROM users")
+
+    batches = execute_batch_selects(conn, queries)
+    (
+        settings_rows,
+        laptop_rows,
+        photo_rows,
+        group_rows,
+        template_rows,
+        schedule_rows,
+        laptop_count_rows,
+        group_last_rows,
+        day_count_rows,
+        history_rows,
+    ) = batches[:10]
+    total_users = int(batches[10][0]["cnt"]) if include_user_count and batches[10] else 0
+
+    settings = dict(DEFAULT_SETTINGS)
+    for row in settings_rows:
+        settings[row["key"]] = row["value"]
+    settings.pop("auth_secret_key", None)
+
+    photos_map: dict[int, list[dict[str, Any]]] = {}
+    for pr in photo_rows:
+        lid = int(pr["laptop_id"])
+        photos_map.setdefault(lid, []).append(
+            {
+                "id": pr["id"],
+                "filename": pr["filename"],
+                "content_type": pr["content_type"],
+                "size_bytes": pr["size_bytes"],
+                "url": f"/api/photos/{pr['id']}",
+            }
+        )
+
+    laptop_counts = {int(r["laptop_id"]): int(r["cnt"]) for r in laptop_count_rows}
+    laptops: list[dict[str, Any]] = []
+    laptops_by_id: dict[int, dict[str, Any]] = {}
+    for row in laptop_rows:
+        item = dict(row)
+        lid = int(item["id"])
+        imgs = list_images_in_dir(item.get("image_dir") or "")
+        cloud_photos = photos_map.get(lid, [])
+        item["images"] = imgs
+        item["cloud_photos"] = cloud_photos
+        item["image_count"] = len({p["filename"] for p in cloud_photos} | set(imgs))
+        item["posted_count"] = laptop_counts.get(lid, 0)
+        laptops.append(item)
+        laptops_by_id[lid] = item
+
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    now_str = now.strftime("%Y-%m-%dT%H:%M")
+
+    group_last_map = {
+        int(r["group_id"]): str(r["last_logged_at"])
+        for r in group_last_rows
+        if r["last_logged_at"]
+    }
+    groups: list[dict[str, Any]] = []
+    groups_by_id: dict[int, dict[str, Any]] = {}
+    for row in group_rows:
+        item = dict(row)
+        gid = int(item["id"])
+        last_ts = group_last_map.get(gid)
+        item["last_posted_at"] = last_ts
+        item["cooldown_remaining_hours"] = 0.0
+        if last_ts:
+            try:
+                last_dt = datetime.strptime(last_ts[:19], "%Y-%m-%dT%H:%M:%S")
+                elapsed_h = (now - last_dt).total_seconds() / 3600.0
+                remain = max(0.0, float(item["cooldown_hours"]) - elapsed_h)
+                item["cooldown_remaining_hours"] = round(remain, 1)
+            except ValueError:
+                pass
+        item["requires_approval"] = bool(item["requires_approval"])
+        item["allow_price"] = bool(item["allow_price"])
+        item["allow_phone_link"] = bool(item["allow_phone_link"])
+        item["is_active"] = bool(item["is_active"])
+        groups.append(item)
+        groups_by_id[gid] = item
+
+    templates: list[dict[str, Any]] = []
+    templates_by_id: dict[int, dict[str, Any]] = {}
+    for row in template_rows:
+        d = dict(row)
+        d["is_active"] = bool(d["is_active"])
+        templates.append(d)
+        templates_by_id[int(d["id"])] = d
+
+    schedule: list[dict[str, Any]] = []
+    for row in schedule_rows:
+        lid = int(row["laptop_id"])
+        gid = int(row["group_id"])
+        laptop = laptops_by_id.get(lid)
+        group = groups_by_id.get(gid)
+        if laptop is None or group is None:
+            continue
+        tpl_id = row.get("template_id")
+        tpl = templates_by_id.get(int(tpl_id)) if tpl_id is not None else None
+        item = dict(row)
+        item["laptop_sku"] = laptop.get("sku", "")
+        item["laptop_name"] = laptop["name"]
+        item["laptop_price"] = laptop["price_vnd"]
+        item["image_dir"] = laptop.get("image_dir") or ""
+        item["laptop_status"] = laptop["status"]
+        item["group_name"] = group["name"]
+        item["group_url"] = group["url"]
+        item["group_category"] = group.get("category") or ""
+        item["group_notes"] = group.get("notes") or ""
+        item["template_name"] = tpl["name"] if tpl else None
+        try:
+            item["warnings"] = json.loads(item.get("warnings_json") or "[]")
+        except json.JSONDecodeError:
+            item["warnings"] = []
+        item["images"] = laptop["images"]
+        item["cloud_photos"] = laptop["cloud_photos"]
+        schedule.append(item)
+
+    history: list[dict[str, Any]] = []
+    for row in history_rows:
+        laptop = laptops_by_id.get(int(row["laptop_id"]))
+        group = groups_by_id.get(int(row["group_id"]))
+        tpl_id = row.get("template_id")
+        tpl = templates_by_id.get(int(tpl_id)) if tpl_id is not None else None
+        item = dict(row)
+        item["laptop_sku"] = laptop.get("sku") if laptop else None
+        item["laptop_name"] = laptop.get("name") if laptop else None
+        item["laptop_price"] = laptop.get("price_vnd") if laptop else None
+        item["group_name"] = group.get("name") if group else None
+        item["group_url"] = group.get("url") if group else None
+        item["template_name"] = tpl.get("name") if tpl else None
+        history.append(item)
+
+    day_counts = {str(r["day"]): int(r["cnt"]) for r in day_count_rows if r["day"]}
+    all_pending = [item for item in schedule if item["status"] in ("pending", "prepared")]
+    due_now = [item for item in all_pending if item["scheduled_at"] <= now_str]
+    upcoming = [item for item in all_pending if item["scheduled_at"] > now_str]
+
+    dashboard = {
+        "posted_today": day_counts.get(today_str, 0),
+        "daily_limit": int(settings.get("daily_post_limit") or 8),
+        "min_interval_minutes": int(settings.get("min_interval_minutes") or 12),
+        "available_laptops": sum(1 for l in laptops if l["status"] == "available"),
+        "total_laptops": len(laptops),
+        "active_groups": sum(1 for g in groups if g["is_active"]),
+        "pending_count": len(all_pending),
+        "due_now": due_now,
+        "upcoming": upcoming,
+        "recent_logs": history[:12],
+        "sound_alert_enabled": settings.get("sound_alert_enabled", "1") == "1",
+        "cloud_runtime": _is_cloud_runtime(),
+        "is_postgres": is_postgres_mode(),
+        "server_time": now_str,
+    }
+
+    return (
+        {
+            "dashboard": dashboard,
+            "laptops": laptops,
+            "groups": groups,
+            "templates": templates,
+            "schedule": schedule,
+            "history": history,
+            "settings": settings,
+        },
+        total_users,
+    )
+
+
 @app.get("/api/bootstrap")
 def get_bootstrap():
-    """Fetch all workspace data in one HTTP call over a single pooled DB connection."""
-    with get_db() as conn:
-        settings = _query_settings(conn)
-        return {
-            "dashboard": _query_dashboard(conn, settings=settings),
-            "laptops": _query_laptops(conn),
-            "groups": _query_groups(conn),
-            "templates": _query_templates(conn),
-            "schedule": _query_schedule(conn, status="all"),
-            "history": _query_history(conn, limit=80),
-            "settings": settings,
-        }
+    """Fetch all workspace data in one HTTP call and 1 PostgreSQL batch round-trip."""
+    return _run_readonly(lambda conn: _build_bootstrap_payload(conn)[0])
 
 
 # ---------------------------------------------------------------------------
@@ -690,8 +926,7 @@ def get_bootstrap():
 @app.get("/api/dashboard")
 def get_dashboard():
     """Return summary metrics, due reminders, upcoming queue, and recent history."""
-    with get_db() as conn:
-        return _query_dashboard(conn)
+    return _run_readonly(lambda conn: _query_dashboard(conn))
 
 
 # ---------------------------------------------------------------------------
@@ -701,15 +936,13 @@ def get_dashboard():
 @app.get("/api/laptops")
 def list_laptops(status: Optional[str] = Query(default=None)):
     """List all laptops with image count and post count."""
-    with get_db() as conn:
-        return _query_laptops(conn, status=status)
+    return _run_readonly(lambda conn: _query_laptops(conn, status=status))
 
 
 @app.get("/api/laptops/next-sku")
 def get_next_laptop_sku():
     """Suggest the next unique SKU code for adding a new laptop."""
-    with get_db() as conn:
-        return {"next_sku": generate_next_sku(conn)}
+    return _run_readonly(lambda conn: {"next_sku": generate_next_sku(conn)})
 
 
 @app.post("/api/laptops", status_code=201)
@@ -865,8 +1098,7 @@ def open_laptop_folder(laptop_id: int):
 @app.get("/api/groups")
 def list_groups():
     """List Facebook groups enriched with cooldown status."""
-    with get_db() as conn:
-        return _query_groups(conn)
+    return _run_readonly(lambda conn: _query_groups(conn))
 
 
 @app.post("/api/groups", status_code=201)
@@ -933,8 +1165,7 @@ def delete_group(group_id: int):
 @app.get("/api/templates")
 def list_templates():
     """List post caption templates."""
-    with get_db() as conn:
-        return _query_templates(conn)
+    return _run_readonly(lambda conn: _query_templates(conn))
 
 
 @app.post("/api/templates", status_code=201)
@@ -1022,8 +1253,7 @@ def render_preview(payload: RenderPreviewRequest):
 @app.get("/api/schedule")
 def list_schedule(status: Optional[str] = Query(default=None)):
     """List scheduled items sorted by scheduled_at."""
-    with get_db() as conn:
-        return _query_schedule(conn, status=status)
+    return _run_readonly(lambda conn: _query_schedule(conn, status=status))
 
 
 @app.post("/api/schedule", status_code=201)
@@ -1287,8 +1517,7 @@ def complete_schedule_post(schedule_id: int, payload: CompletePostRequest):
 @app.get("/api/history")
 def list_history(limit: int = Query(default=100, ge=1, le=500)):
     """List posting history with laptop and group names."""
-    with get_db() as conn:
-        return _query_history(conn, limit=limit)
+    return _run_readonly(lambda conn: _query_history(conn, limit=limit))
 
 
 @app.delete("/api/history/{log_id}")
@@ -1309,8 +1538,7 @@ def delete_history_entry(log_id: int):
 @app.get("/api/settings")
 def get_settings():
     """Fetch safety and notification settings without exposing internal signing secrets."""
-    with get_db() as conn:
-        return _query_settings(conn)
+    return _run_readonly(lambda conn: _query_settings(conn))
 
 
 @app.put("/api/settings")
@@ -1553,19 +1781,23 @@ async def upload_laptop_images(
 
 @app.get("/api/photos/{photo_id}")
 def get_cloud_photo(photo_id: int, download: int = Query(default=0)):
-    """Serve or download a stored laptop photo from database."""
-    with get_db() as conn:
-        row = conn.execute(
+    """Serve or download a stored laptop photo from database with immutable browser caching."""
+    row = _run_readonly(
+        lambda conn: conn.execute(
             "SELECT filename, content_type, data FROM laptop_photos WHERE id = ?",
             (photo_id,),
         ).fetchone()
+    )
     if row is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh.")
     disp = "attachment" if download else "inline"
     return Response(
         content=bytes(row["data"]),
         media_type=row["content_type"] or "image/jpeg",
-        headers={"Content-Disposition": f'{disp}; filename="{row["filename"]}"'},
+        headers={
+            "Content-Disposition": f'{disp}; filename="{row["filename"]}"',
+            "Cache-Control": "private, max-age=86400, immutable",
+        },
     )
 
 

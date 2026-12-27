@@ -19,7 +19,7 @@ USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,40}$")
 PBKDF2_ITERATIONS = 200_000
 _SECRET_CACHE: dict[str, str] = {}
 _USER_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
-_USER_CACHE_TTL = 60.0
+_USER_CACHE_TTL = 600.0
 
 
 def _active_db_key() -> str:

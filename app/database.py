@@ -244,16 +244,51 @@ def _get_pg_pool(pg_url: str) -> Any:
 
             pool = ConnectionPool(
                 conninfo=normalized,
-                min_size=1,
-                max_size=5,
+                min_size=0,
+                max_size=10,
                 open=True,
                 timeout=15.0,
-                max_idle=240.0,
-                check=ConnectionPool.check_connection,
-                kwargs={"row_factory": dict_row, "connect_timeout": 10},
+                max_idle=90.0,
+                kwargs={
+                    "row_factory": dict_row,
+                    "connect_timeout": 10,
+                    "prepare_threshold": None,
+                    "keepalives": 1,
+                    "keepalives_idle": 25,
+                    "keepalives_interval": 5,
+                    "keepalives_count": 3,
+                },
             )
             _PG_POOLS[normalized] = pool
         return pool
+
+
+def is_transient_pg_error(exc: Exception) -> bool:
+    """Return True if an exception indicates a dropped/stale PostgreSQL connection."""
+    try:
+        import psycopg
+
+        return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+    except ImportError:
+        return False
+
+
+def execute_batch_selects(conn: CompatConnection, queries: list[str]) -> list[list[CompatRow]]:
+    """Run multiple parameterless SELECTs in a single network RTT on PostgreSQL."""
+    if not queries:
+        return []
+    if not conn.is_postgres:
+        return [[CompatRow(dict(r)) for r in conn.execute(sql).fetchall()] for sql in queries]
+
+    combined = ";\n".join(q.strip().rstrip(";") for q in queries)
+    cur = conn._conn.cursor()
+    cur.execute(combined)
+    results: list[list[CompatRow]] = []
+    while True:
+        results.append([CompatRow(r) for r in cur.fetchall()])
+        if not cur.nextset():
+            break
+    return results
 
 
 def close_pools() -> None:
@@ -274,7 +309,12 @@ def connect_db(db_path: Path | str | None = None) -> CompatConnection:
         import psycopg
         from psycopg.rows import dict_row
 
-        conn = psycopg.connect(_normalize_pg_url(pg_url), row_factory=dict_row, connect_timeout=10)
+        conn = psycopg.connect(
+            _normalize_pg_url(pg_url),
+            row_factory=dict_row,
+            connect_timeout=10,
+            prepare_threshold=None,
+        )
         return CompatConnection(conn, is_postgres=True)
 
     resolved = get_db_path(db_path)
@@ -286,21 +326,34 @@ def connect_db(db_path: Path | str | None = None) -> CompatConnection:
 
 
 @contextmanager
-def get_db(db_path: Path | str | None = None) -> Iterator[CompatConnection]:
-    """Yield a pooled PostgreSQL connection or local SQLite connection."""
+def get_db(db_path: Path | str | None = None, readonly: bool = False) -> Iterator[CompatConnection]:
+    """Yield a pooled PostgreSQL connection (autocommit on readonly) or local SQLite connection."""
     pg_url = get_database_url(db_path)
     if pg_url:
         pool = _get_pg_pool(pg_url)
         with pool.connection() as raw_conn:
-            yield CompatConnection(raw_conn, is_postgres=True)
+            if readonly and not raw_conn.autocommit:
+                raw_conn.autocommit = True
+                try:
+                    yield CompatConnection(raw_conn, is_postgres=True)
+                finally:
+                    if not raw_conn.closed:
+                        try:
+                            raw_conn.autocommit = False
+                        except Exception:
+                            pass
+            else:
+                yield CompatConnection(raw_conn, is_postgres=True)
         return
 
     conn = connect_db(db_path)
     try:
         yield conn
-        conn.commit()
+        if not readonly:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if not readonly:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -468,6 +521,24 @@ def init_db(db_path: Path | str | None = None) -> None:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower "
             "ON users((LOWER(username)))"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_laptop_photos_laptop_id ON laptop_photos(laptop_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_laptop_photos_batch_key ON laptop_photos(batch_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_schedule_queue_status_time ON schedule_queue(status, scheduled_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_post_logs_logged_at ON post_logs(logged_at DESC, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_post_logs_laptop_id ON post_logs(laptop_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_post_logs_group_id ON post_logs(group_id)"
         )
 
         for key, value in DEFAULT_SETTINGS.items():

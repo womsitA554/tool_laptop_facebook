@@ -1054,10 +1054,11 @@ async function copyTextBrowser(text) {
 // Data Loading & Polling
 // ---------------------------------------------------------------------------
 
-async function refreshAll(silentDueCheck = false) {
-  const data = await api("/api/bootstrap");
+async function refreshAll(silentDueCheck = false, preloadedData = null) {
+  const data = preloadedData || (await api("/api/bootstrap"));
+  const dashboard = data.dashboard || {};
 
-  state.dashboard = data.dashboard;
+  state.dashboard = dashboard;
   state.laptops = data.laptops || [];
   state.groups = data.groups || [];
   state.templates = data.templates || [];
@@ -1322,7 +1323,7 @@ function renderLaptops() {
             <div class="item-meta">${esc(specs || "Chưa điền đủ thông số cấu hình")}</div>
             <div class="item-sub">
               ${esc(l.condition_text || "")}
-              ${l.image_dir ? ` • Ảnh: <strong>${l.image_count}</strong> file` : " • Chưa gắn thư mục ảnh"}
+              ${l.image_count > 0 ? ` • Ảnh: <strong>${l.image_count}</strong> file` : l.image_dir ? ` • Ảnh: <strong>0</strong> file` : " • Chưa gắn ảnh"}
               • Đã đăng ${l.posted_count || 0} lượt
             </div>
           </div>
@@ -2105,7 +2106,7 @@ function openLaptopModal(id = null, cloneFromId = null) {
       brandCustom.value = initialBrand;
     }
   }
-  refreshModalImagesPreview();
+  refreshModalImagesPreview(id && source ? source.cloud_photos || [] : null);
 }
 
 function updateLaptopPriceHint() {
@@ -2115,7 +2116,7 @@ function updateLaptopPriceHint() {
   hint.textContent = `= ${formatVnd(input.value)}`;
 }
 
-async function refreshModalImagesPreview() {
+async function refreshModalImagesPreview(cachedCloudPhotos = null) {
   const dirInput = document.getElementById("laptop-image-dir");
   const idInput = document.getElementById("laptop-id-hidden");
   const batchInput = document.getElementById("laptop-photo-batch-key");
@@ -2128,7 +2129,9 @@ async function refreshModalImagesPreview() {
 
   try {
     let cloudPhotos = [];
-    if (laptopId) {
+    if (Array.isArray(cachedCloudPhotos)) {
+      cloudPhotos = cachedCloudPhotos;
+    } else if (laptopId) {
       const pRes = await api(`/api/laptops/${laptopId}/photos`);
       cloudPhotos = pRes.cloud_photos || [];
     } else if (batchKey) {
@@ -2810,7 +2813,7 @@ function renderAuthScreen() {
 }
 
 async function checkAuthAndBoot(fromExpired = false) {
-  const status = await api("/api/auth/status");
+  const status = await api("/api/auth/status?bootstrap=1");
   state.auth = status;
   if (!status.authenticated) {
     if (state.pollTimer) {
@@ -2825,7 +2828,11 @@ async function checkAuthAndBoot(fromExpired = false) {
   }
 
   renderAuthScreen();
-  await refreshAll(false);
+  try {
+    await refreshAll(false, status.bootstrap || null);
+  } catch (err) {
+    showToast((err && err.message) || "Không tải được dữ liệu từ máy chủ.", "warn");
+  }
   if (!state.pollTimer) {
     state.pollTimer = setInterval(() => {
       if (state.auth && state.auth.authenticated && !document.hidden) {

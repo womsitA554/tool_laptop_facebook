@@ -409,3 +409,87 @@ def test_bootstrap_and_auto_sku_collision_handling(client):
     assert len(boot2["laptops"]) == 2
 
 
+def test_auth_status_bootstrap_and_photo_cache_parity(anon_client):
+    tc, _ = anon_client
+
+    # Unauthenticated auth status never includes bootstrap even with ?bootstrap=1
+    st_anon = tc.get("/api/auth/status?bootstrap=1").json()
+    assert st_anon["authenticated"] is False
+    assert "bootstrap" not in st_anon
+
+    reg = tc.post(
+        "/api/auth/register",
+        json={"username": "shop", "password": "secret123", "display_name": "Shop"},
+    )
+    assert reg.status_code == 201
+
+    assert tc.post("/api/demo/seed").status_code == 200
+    up = tc.post(
+        "/api/laptops/upload-images",
+        data={"laptop_id": "1"},
+        files={"files": ("test.jpg", b"\xff\xd8\xff\xe0test", "image/jpeg")},
+    )
+    assert up.status_code == 200
+    photo_id = up.json()["cloud_photos"][0]["id"]
+    photo_res = tc.get(f"/api/photos/{photo_id}")
+    assert photo_res.status_code == 200
+    assert "max-age=86400" in photo_res.headers.get("cache-control", "")
+
+    st_auth = tc.get("/api/auth/status?bootstrap=1")
+    assert st_auth.status_code == 200
+    st_json = st_auth.json()
+    assert st_json["authenticated"] is True
+    assert "bootstrap" in st_json
+    boot = st_json["bootstrap"]
+
+    assert boot["laptops"] == tc.get("/api/laptops").json()
+    assert boot["templates"] == tc.get("/api/templates").json()
+    assert boot["schedule"] == tc.get("/api/schedule?status=all").json()
+    assert boot["history"] == tc.get("/api/history?limit=80").json()
+    assert boot["settings"] == tc.get("/api/settings").json()
+    dash = tc.get("/api/dashboard").json()
+    assert boot["dashboard"]["total_laptops"] == dash["total_laptops"]
+    assert boot["dashboard"]["available_laptops"] == dash["available_laptops"]
+    assert boot["dashboard"]["pending_count"] == dash["pending_count"]
+    assert boot["dashboard"]["posted_today"] == dash["posted_today"]
+
+
+def test_execute_batch_selects_postgres_nextset():
+    from app.database import CompatConnection, execute_batch_selects
+
+    class _FakePgCursor:
+        def __init__(self) -> None:
+            self.executed: list[str] = []
+            self._sets = [[{"a": 1}], [{"b": 2}, {"b": 3}]]
+            self._idx = 0
+
+        def execute(self, sql: str) -> None:
+            self.executed.append(sql)
+
+        def fetchall(self):
+            return self._sets[self._idx]
+
+        def nextset(self) -> bool:
+            if self._idx + 1 < len(self._sets):
+                self._idx += 1
+                return True
+            return False
+
+    class _FakePgRawConn:
+        def __init__(self) -> None:
+            self.cur = _FakePgCursor()
+
+        def cursor(self):
+            return self.cur
+
+    raw = _FakePgRawConn()
+    conn = CompatConnection(raw, is_postgres=True)
+    res = execute_batch_selects(conn, ["SELECT 1 AS a", "SELECT 2 AS b;"])
+    assert len(raw.cur.executed) == 1
+    assert "SELECT 1 AS a;\nSELECT 2 AS b" == raw.cur.executed[0]
+    assert len(res) == 2
+    assert res[0][0]["a"] == 1
+    assert len(res[1]) == 2
+
+
+
