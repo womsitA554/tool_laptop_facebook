@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Laptop Group Assistant — Trợ lý đăng nhóm bán tự động</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Screen (First-time Setup / Login) -->
+  <div id="auth-screen" class="auth-screen" style="display: none;">
+    <div class="auth-container">
+      <div class="hero-emblem" style="margin-bottom: 12px;">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>
+      </div>
+      <h1 class="auth-title">Laptop Group Assistant</h1>
+      <p class="auth-subtitle" id="auth-subtitle">Đăng nhập để quản lý kho laptop, lịch đăng nhóm & nội dung.</p>
+
+      <div class="card auth-card">
+        <form id="auth-form" class="combo-stack" style="gap: 12px;">
+          <h2 id="auth-heading" style="margin:0 0 2px; font-size:15.5px; font-weight:600;">Đăng nhập</h2>
+          <p id="auth-hint" class="field-hint" style="margin:0; display:none;"></p>
+
+          <div>
+            <label class="field-label">Tên đăng nhập *</label>
+            <input required class="input" id="auth-username" autocomplete="username" placeholder="VD: admin hoặc tenban" />
+          </div>
+          <div id="auth-display-wrap" style="display:none;">
+            <label class="field-label">Tên hiển thị</label>
+            <input class="input" id="auth-display-name" placeholder="VD: Shop Laptop An" />
+          </div>
+          <div>
+            <label class="field-label">Mật khẩu *</label>
+            <input required type="password" class="input" id="auth-password" autocomplete="current-password" placeholder="Tối thiểu 6 ký tự..." />
+          </div>
+          <div id="auth-confirm-wrap" style="display:none;">
+            <label class="field-label">Xác nhận mật khẩu *</label>
+            <input type="password" class="input" id="auth-confirm" autocomplete="new-password" placeholder="Nhập lại mật khẩu..." />
+          </div>
+
+          <div id="auth-error" class="warning-box danger" style="display:none;"></div>
+
+          <button type="submit" class="btn btn-primary btn-lg" id="auth-submit-btn">Đăng nhập</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="auth-toggle-mode" style="display:none; width:100%;">Tạo tài khoản mới</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell" id="app-shell" style="display: none;">
+    <!-- Top Header (#EEE8D5) -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark">LT</span>
+        <span class="topbar-title">Laptop Group Assistant</span>
+        <span class="topbar-sub">Bán tự động • An toàn tài khoản Meta</span>
+      </div>
+      <div class="topbar-right">
+        <div class="rate-pill" id="top-rate-pill">
+          <span>Hôm nay:</span>
+          <strong id="top-rate-text">0 / 8 bài</strong>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-top-smart-schedule">+ Tạo lịch thông minh</button>
+        <button class="btn btn-primary btn-sm" id="btn-top-add-laptop">+ Thêm Laptop</button>
+        <div class="rate-pill" id="top-user-pill" title="Tài khoản đang đăng nhập">
+          <span id="top-user-name">Admin</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-logout">Đăng xuất</button>
+      </div>
+    </header>
+
+    <div class="workspace-body">
+      <!-- Slim Left Navigation Rail (#DDD6C1) -->
+      <nav class="left-rail" aria-label="Điều hướng chính">
+        <button class="rail-btn active" data-view="dashboard" title="Tổng quan & Nhắc việc" aria-label="Tổng quan & Nhắc việc">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <span class="rail-badge hidden" id="badge-due-count" aria-hidden="true">0</span>
+        </button>
+        <button class="rail-btn" data-view="laptops" title="Kho Laptop" aria-label="Kho Laptop">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>
+        </button>
+        <button class="rail-btn" data-view="groups" title="Hội nhóm Facebook" aria-label="Hội nhóm Facebook">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </button>
+        <button class="rail-btn" data-view="templates" title="Mẫu bài viết & Spintax" aria-label="Mẫu bài viết & Spintax">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        </button>
+        <button class="rail-btn" data-view="schedule" title="Lịch đăng bài" aria-label="Lịch đăng bài">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        </button>
+        <button class="rail-btn" data-view="history" title="Nhật ký đã đăng" aria-label="Nhật ký đã đăng">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+        </button>
+        <div class="rail-spacer"></div>
+        <button class="rail-btn" data-view="settings" title="Cài đặt an toàn & Thông báo" aria-label="Cài đặt an toàn & Thông báo">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </nav>
+
+      <!-- Main Workspace Canvas (#FDF6E3) -->
+      <main class="main-canvas">
+        <!-- 1. DASHBOARD -->
+        <section id="view-dashboard" class="view-section active">
+          <div id="dashboard-content"></div>
+        </section>
+
+        <!-- 2. LAPTOPS -->
+        <section id="view-laptops" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Kho Laptop đang bán</h1>
+              <p class="view-subtitle">Quản lý cấu hình, giá bán, thư mục ảnh và trạng thái còn hàng.</p>
+            </div>
+            <div class="toolbar-actions">
+              <button class="btn btn-primary" id="btn-add-laptop">+ Thêm Laptop</button>
+            </div>
+          </div>
+          <div class="filter-bar">
+            <div class="tab-group" id="laptop-filter-tabs">
+              <button class="tab-btn active" data-status="all">Tất cả</button>
+              <button class="tab-btn" data-status="available">Đang bán</button>
+              <button class="tab-btn" data-status="deposited">Đã cọc</button>
+              <button class="tab-btn" data-status="sold">Đã bán</button>
+            </div>
+            <input type="text" id="laptop-search" class="input input-sm" style="width: 260px;" placeholder="Tìm mã (LT-001), tên máy, CPU, cấu hình..." />
+          </div>
+          <div id="laptops-list" class="item-list"></div>
+        </section>
+
+        <!-- 3. GROUPS -->
+        <section id="view-groups" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Hội nhóm Facebook & Quy tắc</h1>
+              <p class="view-subtitle">Thiết lập thời gian nghỉ (cooldown) và luật riêng từng nhóm để không bị spam.</p>
+            </div>
+            <div class="toolbar-actions">
+              <button class="btn btn-primary" id="btn-add-group">+ Thêm Hội nhóm</button>
+            </div>
+          </div>
+          <div id="groups-list" class="item-list"></div>
+        </section>
+
+        <!-- 4. TEMPLATES -->
+        <section id="view-templates" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Mẫu bài viết & Xào nội dung (Spintax)</h1>
+              <p class="view-subtitle">Dùng cú pháp {câu A|câu B|câu C} để mỗi nhóm nhận một văn phong khác nhau.</p>
+            </div>
+            <div class="toolbar-actions">
+              <button class="btn btn-primary" id="btn-add-template">+ Tạo mẫu mới</button>
+            </div>
+          </div>
+
+          <div class="card section-block">
+            <div class="section-heading">
+              <h3>Thử tạo biến thể & Kiểm tra an toàn</h3>
+              <button class="btn btn-secondary btn-sm" id="btn-test-spin">↻ Xào thử bài mới</button>
+            </div>
+            <div class="form-grid" style="margin-bottom: 10px;">
+              <div>
+                <label class="field-label">Chọn Laptop</label>
+                <select id="tester-laptop" class="select"></select>
+              </div>
+              <div>
+                <label class="field-label">Chọn Nhóm kiểm tra luật</label>
+                <select id="tester-group" class="select"></select>
+              </div>
+              <div class="form-full">
+                <label class="field-label">Chọn Mẫu nội dung</label>
+                <select id="tester-template" class="select"></select>
+              </div>
+            </div>
+            <textarea id="tester-output" class="textarea" rows="7" placeholder="Bấm 'Xào thử bài mới' để xem bài viết mẫu..."></textarea>
+            <div id="tester-warnings" class="warning-list" style="margin-top: 8px;"></div>
+          </div>
+
+          <div class="section-heading">
+            <h3>Danh sách mẫu hiện có</h3>
+          </div>
+          <div id="templates-list" class="item-list"></div>
+        </section>
+
+        <!-- 5. SCHEDULE -->
+        <section id="view-schedule" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Lịch đăng bài & Hàng đợi</h1>
+              <p class="view-subtitle">Click vào từng lịch để xem trước & dùng 1-Click Chuẩn bị ở khung bên phải.</p>
+            </div>
+            <div class="toolbar-actions">
+              <button class="btn btn-secondary" id="btn-add-single-schedule">+ Lên lịch đơn lẻ</button>
+              <button class="btn btn-primary" id="btn-open-smart-schedule">+ Tạo lịch thông minh</button>
+            </div>
+          </div>
+          <div class="filter-bar">
+            <div class="tab-group" id="schedule-filter-tabs">
+              <button class="tab-btn active" data-status="active">Chờ & Đã chuẩn bị</button>
+              <button class="tab-btn" data-status="posted">Đã đăng</button>
+              <button class="tab-btn" data-status="awaiting_approval">Chờ duyệt</button>
+              <button class="tab-btn" data-status="skipped">Bỏ qua</button>
+              <button class="tab-btn" data-status="all">Tất cả</button>
+            </div>
+          </div>
+          <div id="schedule-list" class="item-list"></div>
+        </section>
+
+        <!-- 6. HISTORY -->
+        <section id="view-history" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Nhật ký lịch sử đăng bài</h1>
+              <p class="view-subtitle">Theo dõi các bài đã đăng lên từng nhóm để kiểm soát tần suất và tránh trùng nội dung.</p>
+            </div>
+          </div>
+          <div id="history-list" class="item-list"></div>
+        </section>
+
+        <!-- 7. SETTINGS -->
+        <section id="view-settings" class="view-section">
+          <div class="view-header">
+            <div>
+              <h1 class="view-title">Cài đặt an toàn & Thông báo</h1>
+              <p class="view-subtitle">Giới hạn nhịp đăng và kênh nhắc lịch khi đến giờ.</p>
+            </div>
+          </div>
+          <form id="settings-form" class="card form-grid">
+            <div>
+              <label class="field-label">Giới hạn bài tối đa / ngày</label>
+              <input type="number" min="1" max="50" id="set-daily-limit" class="input" />
+            </div>
+            <div>
+              <label class="field-label">Giãn cách tối thiểu giữa 2 bài (phút)</label>
+              <input type="number" min="3" max="240" id="set-min-interval" class="input" />
+            </div>
+            <div>
+              <label class="field-label">Thời gian nghỉ mặc định của nhóm (giờ)</label>
+              <input type="number" min="1" max="720" id="set-default-cooldown" class="input" />
+            </div>
+            <div style="display:flex; flex-direction:column; justify-content:flex-end; gap:8px;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-toast-enabled" />
+                <span>Bật thông báo Windows Toast khi đến giờ</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-sound-enabled" />
+                <span>Phát âm báo nhẹ trên trình duyệt</span>
+              </label>
+            </div>
+            <div class="form-full">
+              <label class="field-label">Từ khóa nhạy cảm cần cảnh báo (phân cách bằng dấu phẩy)</label>
+              <textarea id="set-sensitive-words" class="textarea" rows="3"></textarea>
+            </div>
+
+            <div class="form-full">
+              <hr class="divider" />
+              <label class="checkbox-row" style="margin-top:6px;">
+                <input type="checkbox" id="set-telegram-enabled" />
+                <span><strong>Gửi thêm nhắc lịch qua Telegram</strong> (tùy chọn khi bạn không ngồi trước máy)</span>
+              </label>
+            </div>
+            <div>
+              <label class="field-label">Telegram Bot Token</label>
+              <input type="text" id="set-telegram-token" class="input" placeholder="123456:ABC-DEF..." />
+            </div>
+            <div>
+              <label class="field-label">Telegram Chat ID</label>
+              <input type="text" id="set-telegram-chat-id" class="input" placeholder="987654321" />
+            </div>
+
+            <div class="form-full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-allow-registration" />
+                <span>Mở khóa đăng ký thêm tài khoản mới (mặc định tắt để người lạ không đăng ký được)</span>
+              </label>
+            </div>
+
+            <div class="form-full" style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-top:6px;">
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-test-toast">Thử thông báo Windows</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-test-telegram">Thử gửi Telegram</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-req-browser-notif">Bật thông báo trình duyệt</button>
+              </div>
+              <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+            </div>
+          </form>
+
+          <form id="password-form" class="card form-grid" style="margin-top: 16px;">
+            <div class="form-full">
+              <h3 style="margin:0 0 2px; font-size:14px; font-weight:600;">Đổi mật khẩu đăng nhập</h3>
+              <p class="field-hint" style="margin:0;">Cập nhật mật khẩu bảo vệ tài khoản cá nhân của bạn.</p>
+            </div>
+            <div>
+              <label class="field-label">Mật khẩu hiện tại *</label>
+              <input required type="password" id="pw-current" class="input" autocomplete="current-password" />
+            </div>
+            <div>
+              <label class="field-label">Mật khẩu mới (tối thiểu 6 ký tự) *</label>
+              <input required type="password" id="pw-new" class="input" minlength="6" autocomplete="new-password" />
+            </div>
+            <div class="form-full" style="display:flex; justify-content:flex-end;">
+              <button type="submit" class="btn btn-secondary btn-sm">Cập nhật mật khẩu</button>
+            </div>
+          </form>
+        </section>
+      </main>
+
+      <!-- Right Assistant Panel (#F5EFDD) -->
+      <aside class="assistant-panel" aria-label="Trợ lý chuẩn bị đăng bài">
+        <div class="assistant-header">
+          <h2>Trợ lý Chuẩn bị Đăng bài</h2>
+          <span class="badge badge-neutral" id="assistant-status-badge">Chưa chọn bài</span>
+        </div>
+        <div class="assistant-body" id="assistant-body">
+          <div class="empty-state">
+            Chọn một lịch đăng ở khung bên trái để xem nội dung, kiểm tra an toàn và bấm <strong>1-Click Chuẩn bị</strong>.
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Reusable Modal -->
+  <div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Biểu mẫu</h3>
+        <button class="btn btn-ghost btn-sm" id="modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
